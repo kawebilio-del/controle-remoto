@@ -1,0 +1,53 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Criar projeto
+        run: |
+          mkdir -p lib && cp main.dart lib/main.dart
+          flutter create --platforms=android --org com.controle --project-name controle_remoto .
+          flutter pub add shared_preferences
+          flutter pub add --dev flutter_launcher_icons
+          printf '\nflutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n  adaptive_icon_background: "#1FD1B0"\n  adaptive_icon_foreground: "assets/icon_fg.png"\n' >> pubspec.yaml
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>\n    <application android:usesCleartextTraffic="true"|' $M
+          sed -i 's|android:label="[^"]*"|android:label="Controle Remoto"|' $M
+      - name: Criar icone
+        run: |
+          pip install pillow
+          mkdir -p assets
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw
+          S=1024
+          def remote(d,s,body,fg):
+              ox=oy=S//2; w,h=int(430*s),int(760*s); x0,y0=ox-w//2,oy-h//2
+              d.rounded_rectangle([x0,y0,x0+w,y0+h],radius=int(120*s),fill=body)
+              r=int(40*s); cy=y0+int(110*s); d.ellipse([ox-r,cy-r,ox+r,cy+r],fill=(240,82,82,255))
+              R=int(140*s); c2=y0+int(340*s); d.ellipse([ox-R,c2-R,ox+R,c2+R],outline=fg,width=int(22*s))
+              r2=int(52*s); d.ellipse([ox-r2,c2-r2,ox+r2,c2+r2],fill=fg)
+              for xx in (-100,0,100):
+                  for yy in (540,620):
+                      rr=int(26*s); bx=ox+int(xx*s); by=y0+int(yy*s); d.ellipse([bx-rr,by-rr,bx+rr,by+rr],fill=fg)
+          T=(31,209,176,255); W=(255,255,255,255)
+          a=Image.new("RGBA",(S,S),T); d=ImageDraw.Draw(a); d.ellipse([-200,-300,700,600],fill=(70,222,192,255)); remote(d,1,W,T); a.convert("RGB").save("assets/icon.png")
+          b=Image.new("RGBA",(S,S),(0,0,0,0)); remote(ImageDraw.Draw(b),.78,W,T); b.save("assets/icon_fg.png")
+          PY
+      - run: dart run flutter_launcher_icons
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: controle-remoto-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
