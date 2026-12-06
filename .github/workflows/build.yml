@@ -19,7 +19,7 @@ jobs:
         run: |
           mkdir -p lib && cp main.dart lib/main.dart
           flutter create --platforms=android --org com.controle --project-name controle_remoto .
-          flutter pub add shared_preferences
+          flutter pub add shared_preferences basic_utils crypto
           flutter pub add --dev flutter_launcher_icons
           printf '\nflutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n  adaptive_icon_background: "#1FD1B0"\n  adaptive_icon_foreground: "assets/icon_fg.png"\n' >> pubspec.yaml
           M=android/app/src/main/AndroidManifest.xml
