@@ -337,11 +337,9 @@ class AndroidTv extends Driver {
 
   Future<Map<String, String>> _identity() async {
     final p = await SharedPreferences.getInstance();
-    var l = p.getStringList('atv_id');
-    if (l == null) {
-      l = await Isolate.run(_genIdentity);
-      await p.setStringList('atv_id', l);
-    }
+    final saved = p.getStringList('atv_id');
+    final List<String> l = saved ?? await Isolate.run<List<String>>(_genIdentity);
+    if (saved == null) await p.setStringList('atv_id', l);
     return {'cert': l[0], 'key': l[1], 'mod': l[2], 'exp': l[3]};
   }
 
