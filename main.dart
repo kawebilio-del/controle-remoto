@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:basic_utils/basic_utils.dart' show CryptoUtils, X509Utils;
+import 'package:crypto/crypto.dart' as cr;
+import 'package:pointycastle/export.dart' as pc;
 
 const bg = Color(0xFFF6F6F6), shD = Color(0xFFD9DBDD), ic = Color(0xFF9AA39B), acc = Color(0xFF1FD1B0), red = Color(0xFFF05252);
 const _t = Duration(seconds: 5);
-enum Brand { roku, samsung, lg }
+enum Brand { roku, samsung, lg, androidtv }
 
 class Tv {
   final String name, ip;
@@ -18,6 +22,7 @@ class Tv {
 HttpClient _loose() => HttpClient()..badCertificateCallback = (c, h, p) => true;
 
 abstract class Driver {
+  Future<String> Function()? askCode;
   Future<void> connect();
   Future<void> send(String k);
   Future<void> text(String t) async => throw UnsupportedError('Teclado nao suportado');
@@ -177,6 +182,245 @@ class Lg extends Driver {
   }
 }
 
+List<int> _varint(int v) {
+  final o = <int>[];
+  while (v > 0x7f) {
+    o.add((v & 0x7f) | 0x80);
+    v >>= 7;
+  }
+  o.add(v);
+  return o;
+}
+List<int> _fInt(int f, int v) => [..._varint(f << 3), ..._varint(v)];
+List<int> _fBytes(int f, List<int> b) => [..._varint((f << 3) | 2), ..._varint(b.length), ...b];
+List<int> _fStr(int f, String s) => _fBytes(f, utf8.encode(s));
+
+Map<int, Object> _parse(List<int> b) {
+  final m = <int, Object>{};
+  var i = 0;
+  int rd() {
+    var v = 0, s = 0, x;
+    do {
+      x = b[i++];
+      v |= (x & 0x7f) << s;
+      s += 7;
+    } while ((x & 0x80) != 0);
+    return v;
+  }
+  while (i < b.length) {
+    final k = rd(), f = k >> 3, t = k & 7;
+    if (t == 0) {
+      m[f] = rd();
+    } else if (t == 2) {
+      final l = rd();
+      m[f] = b.sublist(i, i + l);
+      i += l;
+    } else if (t == 5) {
+      i += 4;
+    } else if (t == 1) {
+      i += 8;
+    } else {
+      break;
+    }
+  }
+  return m;
+}
+
+String _hex(BigInt n) {
+  var h = n.toRadixString(16);
+  if (h.length.isOdd) h = '0$h';
+  return h;
+}
+String _hexb(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+List<int> _unhex(String h) => [for (var i = 0; i < h.length; i += 2) int.parse(h.substring(i, i + 2), radix: 16)];
+
+List<String> _genIdentity() {
+  final pair = CryptoUtils.generateRSAKeyPair();
+  final priv = pair.privateKey as pc.RSAPrivateKey;
+  final pub = pair.publicKey as pc.RSAPublicKey;
+  final csr = X509Utils.generateRsaCsrPem({'CN': 'controle-remoto'}, priv, pub);
+  final cert = X509Utils.generateSelfSignedCertificate(priv, csr, 3650);
+  final key = CryptoUtils.encodeRSAPrivateKeyToPem(priv);
+  return [cert, key, _hex(pub.modulus!), _hex(pub.exponent!)];
+}
+
+List<int> _tlv(List<int> b, int i) {
+  var l = b[i + 1], o = i + 2;
+  if ((l & 0x80) != 0) {
+    final n = l & 0x7f;
+    l = 0;
+    for (var k = 0; k < n; k++) {
+      l = (l << 8) | b[o++];
+    }
+  }
+  return [o, o + l];
+}
+
+List<String> _rsaFromDer(List<int> b) {
+  var p = _tlv(b, _tlv(b, 0)[0])[0];
+  if (b[p] == 0xA0) p = _tlv(b, p)[1];
+  for (var k = 0; k < 5; k++) {
+    p = _tlv(b, p)[1];
+  }
+  final sp = _tlv(b, p)[0];
+  final bs = _tlv(b, _tlv(b, sp)[1])[0];
+  final rs = _tlv(b, bs + 1)[0];
+  final n = _tlv(b, rs);
+  var mod = b.sublist(n[0], n[1]);
+  while (mod.isNotEmpty && mod[0] == 0) {
+    mod = mod.sublist(1);
+  }
+  final e = _tlv(b, n[1]);
+  var ex = b.sublist(e[0], e[1]);
+  while (ex.length > 1 && ex[0] == 0) {
+    ex = ex.sublist(1);
+  }
+  return [_hexb(mod), _hexb(ex)];
+}
+
+class Framed {
+  Framed(this.s) {
+    s.listen((d) {
+      _buf.addAll(d);
+      _pump();
+    }, onDone: _fail, onError: (_) => _fail());
+  }
+  final SecureSocket s;
+  final _buf = <int>[], _q = <List<int>>[];
+  Completer<List<int>>? _w;
+  bool closed = false;
+  void Function(List<int>)? onMsg;
+  void _pump() {
+    while (_buf.isNotEmpty) {
+      var i = 0, l = 0, sh = 0, x = 0;
+      do {
+        if (i >= _buf.length) return;
+        x = _buf[i++];
+        l |= (x & 0x7f) << sh;
+        sh += 7;
+      } while ((x & 0x80) != 0);
+      if (_buf.length < i + l) return;
+      final m = _buf.sublist(i, i + l);
+      _buf.removeRange(0, i + l);
+      if (onMsg != null) {
+        onMsg!(m);
+      } else if (_w != null) {
+        final w = _w!;
+        _w = null;
+        w.complete(m);
+      } else {
+        _q.add(m);
+      }
+    }
+  }
+  void _fail() {
+    closed = true;
+    final w = _w;
+    _w = null;
+    if (w != null && !w.isCompleted) w.completeError('conexao fechada');
+  }
+  Future<List<int>> next() {
+    if (_q.isNotEmpty) return Future.value(_q.removeAt(0));
+    if (closed) return Future.error('conexao fechada');
+    _w = Completer<List<int>>();
+    return _w!.future.timeout(const Duration(seconds: 40));
+  }
+  void send(List<int> m) => s.add([..._varint(m.length), ...m]);
+}
+
+class AndroidTv extends Driver {
+  AndroidTv(this.ip);
+  final String ip;
+  SecureSocket? _s;
+  Framed? _f;
+  static const _k = {'power': 26, 'input': 178, 'up': 19, 'down': 20, 'left': 21, 'right': 22, 'ok': 23, 'home': 3, 'back': 4, 'menu': 82, 'volup': 24, 'voldown': 25};
+
+  Future<Map<String, String>> _identity() async {
+    final p = await SharedPreferences.getInstance();
+    var l = p.getStringList('atv_id');
+    if (l == null) {
+      l = await Isolate.run(_genIdentity);
+      await p.setStringList('atv_id', l);
+    }
+    return {'cert': l[0], 'key': l[1], 'mod': l[2], 'exp': l[3]};
+  }
+
+  SecurityContext _ctx(Map<String, String> id) => SecurityContext(withTrustedRoots: false)
+    ..useCertificateChainBytes(utf8.encode(id['cert']!))
+    ..usePrivateKeyBytes(utf8.encode(id['key']!));
+
+  List<int> _outer(int field, List<int> body) => [..._fInt(1, 2), ..._fInt(2, 200), ..._fBytes(field, body)];
+
+  Future<void> _pair(Map<String, String> id) async {
+    final s = await SecureSocket.connect(ip, 6467, context: _ctx(id), onBadCertificate: (_) => true, timeout: _t);
+    final f = Framed(s);
+    try {
+      f.send(_outer(10, [..._fStr(1, 'atvremote'), ..._fStr(2, 'Controle Remoto')]));
+      await f.next();
+      final enc = [..._fInt(1, 3), ..._fInt(2, 6)];
+      f.send(_outer(20, [..._fBytes(1, enc), ..._fInt(3, 1)]));
+      await f.next();
+      f.send(_outer(30, [..._fBytes(1, enc), ..._fInt(2, 1)]));
+      await f.next();
+      final code = ((await askCode!()).trim()).toLowerCase();
+      if (code.length != 6) throw 'Codigo invalido';
+      final srv = _rsaFromDer(s.peerCertificate!.der);
+      final hash = cr.sha256.convert([..._unhex(id['mod']!), ..._unhex(id['exp']!), ..._unhex(srv[0]), ..._unhex(srv[1]), ..._unhex(code.substring(2))]).bytes;
+      if (hash[0] != int.parse(code.substring(0, 2), radix: 16)) throw 'Codigo errado';
+      f.send(_outer(40, _fBytes(1, hash)));
+      await f.next();
+    } finally {
+      s.destroy();
+    }
+  }
+
+  Future<void> _remote(Map<String, String> id) async {
+    final s = await SecureSocket.connect(ip, 6466, context: _ctx(id), onBadCertificate: (_) => true, timeout: _t);
+    final f = Framed(s);
+    _s = s;
+    _f = f;
+    final ready = Completer<void>();
+    f.onMsg = (m) {
+      final x = _parse(m);
+      if (x[1] != null) {
+        f.send(_fBytes(1, [..._fInt(1, 622), ..._fBytes(2, [..._fStr(1, 'Controle'), ..._fStr(2, 'Flutter'), ..._fInt(3, 1), ..._fStr(4, '1'), ..._fStr(5, 'controle.remoto'), ..._fStr(6, '1.0.0')])]));
+      } else if (x[2] != null) {
+        f.send(_fBytes(2, _fInt(1, 622)));
+        if (!ready.isCompleted) ready.complete();
+      } else if (x[8] != null) {
+        final v = _parse(x[8] as List<int>)[1];
+        f.send(_fBytes(9, _fInt(1, v is int ? v : 0)));
+      }
+    };
+    await ready.future.timeout(const Duration(seconds: 10));
+  }
+
+  @override
+  Future<void> connect() async {
+    final id = await _identity();
+    final p = await SharedPreferences.getInstance();
+    if (p.getBool('atv_ok_$ip') != true) {
+      await _pair(id);
+      await p.setBool('atv_ok_$ip', true);
+    }
+    try {
+      await _remote(id);
+    } catch (e) {
+      await p.remove('atv_ok_$ip');
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> send(String k) async {
+    if (_f == null || _f!.closed) throw 'desconectado';
+    _f!.send(_fBytes(10, [..._fInt(1, _k[k]!), ..._fInt(2, 3)]));
+  }
+
+  @override
+  void close() => _s?.destroy();
+}
+
 Future<List<Tv>> discover() async {
   final found = <String, Tv>{};
   final jobs = <Future<void>>[];
@@ -219,9 +463,16 @@ Future<void> _identify(String ip, String txt, Map<String, Tv> found) async {
   } else if (all.contains('webos') || all.contains('lg electronics') || all.contains('lge')) {
     b = Brand.lg;
   }
+  if (b == null) {
+    try {
+      final k = await Socket.connect(ip, 6466, timeout: const Duration(seconds: 1));
+      k.destroy();
+      b = Brand.androidtv;
+    } catch (_) {}
+  }
   if (b == null) return;
   final m = RegExp(r'<friendlyName>(.*?)</friendlyName>').firstMatch(xml);
-  found[ip] = Tv(m?.group(1) ?? b.name.toUpperCase(), ip, b);
+  found[ip] = Tv(m?.group(1) ?? (b == Brand.androidtv ? 'Android TV' : b.name.toUpperCase()), ip, b);
 }
 
 void main() => runApp(MaterialApp(debugShowCheckedModeBanner: false, title: 'Controle Remoto', theme: ThemeData(useMaterial3: true, scaffoldBackgroundColor: bg, colorSchemeSeed: acc), home: const Home()));
@@ -292,8 +543,9 @@ class _HomeState extends State<Home> {
 
   Future<void> connect(Tv t, {bool quiet = false}) async {
     setState(() => busy = true);
-    final d = t.brand == Brand.roku ? Roku(t.ip) : t.brand == Brand.samsung ? Samsung(t.ip) : Lg(t.ip);
-    if (!quiet && t.brand != Brand.roku) toast('Aceite o pedido na tela da TV');
+    final Driver d = t.brand == Brand.roku ? Roku(t.ip) : t.brand == Brand.samsung ? Samsung(t.ip) : t.brand == Brand.lg ? Lg(t.ip) : AndroidTv(t.ip);
+    d.askCode = askCode;
+    if (!quiet && t.brand != Brand.roku) toast(t.brand == Brand.androidtv ? 'Veja o codigo na tela da TV' : 'Aceite o pedido na tela da TV');
     try {
       await d.connect();
       drv?.close();
@@ -309,6 +561,12 @@ class _HomeState extends State<Home> {
       if (!quiet && mounted) toast('Nao consegui conectar');
     }
     if (mounted) setState(() => busy = false);
+  }
+
+  Future<String> askCode() async {
+    final c = TextEditingController();
+    final v = await showDialog<String>(context: context, barrierDismissible: false, builder: (x) => AlertDialog(title: const Text('Codigo da TV'), content: TextField(controller: c, autofocus: true, decoration: const InputDecoration(hintText: '6 caracteres da tela da TV')), actions: [TextButton(onPressed: () => Navigator.pop(x, c.text), child: const Text('OK'))]));
+    return v ?? '';
   }
 
   Future<void> press(String k) async {
@@ -349,7 +607,7 @@ class _HomeState extends State<Home> {
   Future<void> addIp() async {
     final c = TextEditingController();
     Brand b = Brand.roku;
-    final ok = await showDialog<bool>(context: context, builder: (x) => StatefulBuilder(builder: (x, set) => AlertDialog(title: const Text('Adicionar TV'), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'IP da TV (ex: 192.168.0.20)')), DropdownButton<Brand>(value: b, isExpanded: true, items: const [DropdownMenuItem(value: Brand.roku, child: Text('Roku')), DropdownMenuItem(value: Brand.samsung, child: Text('Samsung')), DropdownMenuItem(value: Brand.lg, child: Text('LG'))], onChanged: (v) => set(() => b = v!))]), actions: [TextButton(onPressed: () => Navigator.pop(x, true), child: const Text('Conectar'))])));
+    final ok = await showDialog<bool>(context: context, builder: (x) => StatefulBuilder(builder: (x, set) => AlertDialog(title: const Text('Adicionar TV'), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'IP da TV (ex: 192.168.0.20)')), DropdownButton<Brand>(value: b, isExpanded: true, items: const [DropdownMenuItem(value: Brand.roku, child: Text('Roku')), DropdownMenuItem(value: Brand.samsung, child: Text('Samsung')), DropdownMenuItem(value: Brand.lg, child: Text('LG')), DropdownMenuItem(value: Brand.androidtv, child: Text('Android TV (Aiwa, TCL, Philco...)'))], onChanged: (v) => set(() => b = v!))]), actions: [TextButton(onPressed: () => Navigator.pop(x, true), child: const Text('Conectar'))])));
     if (ok == true && c.text.trim().isNotEmpty) connect(Tv(c.text.trim(), c.text.trim(), b));
   }
 
@@ -396,7 +654,7 @@ class _HomeState extends State<Home> {
 
   Widget settings() => ListView(padding: const EdgeInsets.all(18), children: [
         SwitchListTile(title: const Text('Vibrar ao tocar'), value: vib, onChanged: (v) => setState(() => vib = v)),
-        const Padding(padding: EdgeInsets.all(16), child: Text('Funciona com TVs Roku, Samsung e LG ligadas na mesma rede Wi-Fi do celular.')),
+        const Padding(padding: EdgeInsets.all(16), child: Text('Funciona com TVs Roku, Samsung, LG e Android TV ligadas na mesma rede Wi-Fi do celular.')),
       ]);
 
   @override
